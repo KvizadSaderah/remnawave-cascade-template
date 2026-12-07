@@ -1,0 +1,18 @@
+---
+ru_entry_domain: edge.example.com
+panel_domain: adm.example.com
+sub_domain: sub.example.com
+
+ru_relay_ip: 203.0.113.10
+eu_exit_ip: 198.51.100.20
+ssh_port: 49222
+
+panel_subnet: 172.30.0.0/24
+panel_gateway: 172.30.0.1
+
+remnawave_backend_image: remnawave/backend:3.4.11
+remnawave_sub_image: remnawave/subscription-page:8.0.1
+remnawave_node_image: remnawave/node:3.4.6
+postgres_image: postgres:17.2-alpine
+valkey_image: valkey/valkey:8.0-alpine
+caddy_image: caddy:2.9-alpine

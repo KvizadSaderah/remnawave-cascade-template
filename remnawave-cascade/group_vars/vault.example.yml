@@ -1,0 +1,19 @@
+---
+# Copy this file to group_vars/vault.yml, fill in your values, and encrypt with:
+#   ansible-vault encrypt group_vars/vault.yml
+
+# Node SECRET_KEY from Remnawave Panel (/api/keygen or Nodes -> Create)
+vault_ru_ssl_cert: "REPLACE_WITH_NODE_SECRET_KEY"
+vault_eu_ssl_cert: "REPLACE_WITH_NODE_SECRET_KEY"
+
+# Service user 'q' sudo password (generate hash with: openssl passwd -6 "YOUR_PASSWORD")
+vault_q_password: "REPLACE_WITH_STRONG_PASSWORD"
+vault_q_password_hash: "$6$REPLACE_WITH_SHA512_CRYPT_HASH"
+ansible_become_pass: "{{ vault_q_password }}"
+
+# Telegram bot alerts (from @BotFather and @userinfobot)
+vault_telegram_bot_token: "123456789:REPLACE_WITH_BOT_TOKEN"
+vault_telegram_chat_id: "123456789"
+
+# Random secret for the Caddy Telegram relay (generate with: openssl rand -hex 24)
+vault_tg_relay_secret: "REPLACE_WITH_RANDOM_HEX_SECRET"

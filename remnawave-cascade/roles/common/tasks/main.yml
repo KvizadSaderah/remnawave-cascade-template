@@ -1,0 +1,299 @@
+---
+- name: Preflight | Verify supported Debian OS and resources
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Debian'
+      - ansible_facts['distribution_major_version'] | int >= 12
+      - ansible_facts['architecture'] == 'x86_64'
+      - ansible_facts['service_mgr'] == 'systemd'
+      - ansible_facts['processor_vcpus'] | int >= (2 if 'eu_exit' in group_names else 1)
+      - ansible_facts['memtotal_mb'] | int >= (1700 if 'eu_exit' in group_names else 850)
+    fail_msg: "Host does not meet Debian 12+/x86_64/resource requirements."
+
+- name: Update apt cache and upgrade packages
+  ansible.builtin.apt:
+    update_cache: true
+    upgrade: safe
+    cache_valid_time: 3600
+
+- name: Install required base packages
+  ansible.builtin.apt:
+    name:
+      - curl
+      - git
+      - ufw
+      - fail2ban
+      - logrotate
+      - ca-certificates
+      - gnupg
+      - jq
+      - python3-pip
+      - unattended-upgrades
+    state: present
+
+- name: Configure unattended-upgrades for security patches (no auto-reboot)
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::AutocleanInterval "7";
+
+- name: Configure fail2ban SSH and recidive jails
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/sshd.local
+    mode: "0644"
+    content: |
+      [sshd]
+      enabled = true
+      port = {{ ssh_port }}
+      maxretry = 5
+      findtime = 10m
+      bantime = 1h
+
+      [recidive]
+      enabled = true
+      logpath = /var/log/fail2ban.log
+      banaction = %(banaction_allports)s
+      bantime = 1w
+      findtime = 1d
+      maxretry = 3
+
+- name: Ensure fail2ban is enabled and running
+  ansible.builtin.service:
+    name: fail2ban
+    enabled: true
+    state: restarted
+
+- name: Ensure service user q exists with sudo group and vault password
+  ansible.builtin.user:
+    name: q
+    shell: /bin/bash
+    groups: sudo
+    append: true
+    create_home: true
+    password: "{{ vault_q_password_hash }}"
+    update_password: always
+
+- name: Remove passwordless sudo for user q (require password for become)
+  ansible.builtin.file:
+    path: /etc/sudoers.d/q
+    state: absent
+
+- name: Lock root password
+  ansible.builtin.user:
+    name: root
+    password_lock: true
+
+- name: Remove temporary Port 22 line from sshd_config
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^Port\s+22$'
+    state: absent
+    validate: "/usr/sbin/sshd -t -f %s"
+  notify: Restart ssh
+
+- name: Harden SSH configuration
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    validate: "/usr/sbin/sshd -t -f %s"
+  loop:
+    - { regexp: '^#?Port\s+', line: "Port {{ ssh_port }}" }
+    - { regexp: '^#?PasswordAuthentication\s+', line: 'PasswordAuthentication no' }
+    - { regexp: '^#?ChallengeResponseAuthentication\s+', line: 'ChallengeResponseAuthentication no' }
+    - { regexp: '^#?KbdInteractiveAuthentication\s+', line: 'KbdInteractiveAuthentication no' }
+    - { regexp: '^#?PubkeyAuthentication\s+', line: 'PubkeyAuthentication yes' }
+    - { regexp: '^#?PermitRootLogin\s+', line: 'PermitRootLogin no' }
+    - { regexp: '^#?MaxAuthTries\s+', line: 'MaxAuthTries 3' }
+    - { regexp: '^#?X11Forwarding\s+', line: 'X11Forwarding no' }
+  notify: Restart ssh
+
+- name: Check if swapfile exists
+  ansible.builtin.stat:
+    path: /swapfile
+  register: swapfile_stat
+
+- name: Create 2G swapfile
+  ansible.builtin.command: fallocate -l 2G /swapfile
+  when: not swapfile_stat.stat.exists
+
+- name: Set permissions on swapfile
+  ansible.builtin.file:
+    path: /swapfile
+    mode: "0600"
+    owner: root
+    group: root
+
+- name: Format swapfile if not already formatted
+  ansible.builtin.command: mkswap /swapfile
+  when: not swapfile_stat.stat.exists
+
+- name: Enable swapfile
+  ansible.builtin.command: swapon /swapfile
+  when: not swapfile_stat.stat.exists
+
+- name: Ensure swapfile is mounted in /etc/fstab
+  ansible.posix.mount:
+    name: none
+    src: /swapfile
+    fstype: swap
+    opts: sw
+    passno: "0"
+    dump: "0"
+    state: present
+
+- name: Apply sysctl network and memory settings
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+    reload: true
+  loop:
+    - { name: "vm.swappiness", value: "10" }
+    - { name: "net.core.default_qdisc", value: "fq" }
+    - { name: "net.ipv4.tcp_congestion_control", value: "bbr" }
+    - { name: "net.ipv4.ip_forward", value: "1" }
+
+- name: Ensure /etc/apt/keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download Docker official GPG key
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/debian/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    mode: "0644"
+
+- name: Add Docker official apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian {{ ansible_facts['distribution_release'] }} stable"
+    filename: docker
+    state: present
+
+- name: Install Docker Engine and Compose v2 plugin
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Ensure Docker service is enabled and running
+  ansible.builtin.service:
+    name: docker
+    enabled: true
+    state: started
+
+- name: Ensure /var/log/remnanode directory exists
+  ansible.builtin.file:
+    path: /var/log/remnanode
+    state: directory
+    mode: "0755"
+
+- name: Configure logrotate for remnanode
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/remnanode
+    mode: "0644"
+    content: |
+      /var/log/remnanode/*.log {
+          size 50M
+          rotate 5
+          compress
+          delaycompress
+          missingok
+          notifempty
+          copytruncate
+      }
+
+- name: UFW | Set default incoming deny and outgoing allow
+  community.general.ufw:
+    direction: "{{ item.direction }}"
+    policy: "{{ item.policy }}"
+  loop:
+    - { direction: incoming, policy: deny }
+    - { direction: outgoing, policy: allow }
+
+- name: UFW | Allow custom SSH port first
+  community.general.ufw:
+    rule: allow
+    port: "{{ ssh_port | string }}"
+    proto: tcp
+
+- name: UFW | Remove legacy port 22/tcp rule
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+    delete: true
+
+- name: UFW | RU-Relay rules
+  when: "'ru_relay' in group_names"
+  block:
+    - name: UFW | Allow public 443/tcp and 8443/tcp on RU-Relay
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "443"
+        - "8443"
+
+    - name: UFW | Allow 2222/tcp strictly from EU-Exit on RU-Relay
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ eu_exit_ip }}"
+        port: "2222"
+        proto: tcp
+
+- name: UFW | EU-Exit rules
+  when: "'eu_exit' in group_names"
+  block:
+    - name: UFW | Allow public 80/tcp and 443/tcp on EU-Exit
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "80"
+        - "443"
+
+    - name: UFW | Allow 8443/tcp strictly from RU-Relay on EU-Exit
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ ru_relay_ip }}"
+        port: "8443"
+        proto: tcp
+
+    - name: UFW | Allow 2222/tcp from panel Docker subnet on EU-Exit
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ panel_subnet }}"
+        port: "2222"
+        proto: tcp
+
+- name: UFW | Enable firewall
+  community.general.ufw:
+    state: enabled
+
+- name: Deploy lightweight Telegram healthcheck script
+  ansible.builtin.template:
+    src: healthcheck.sh.j2
+    dest: /usr/local/sbin/cascade-healthcheck.sh
+    mode: "0700"
+  no_log: true
+
+- name: Schedule cascade healthcheck every 5 minutes
+  ansible.builtin.cron:
+    name: "Cascade system healthcheck"
+    minute: "*/5"
+    user: root
+    job: "/usr/local/sbin/cascade-healthcheck.sh >/dev/null 2>&1"

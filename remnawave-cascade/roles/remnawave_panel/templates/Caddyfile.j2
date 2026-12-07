@@ -1,0 +1,25 @@
+{{ panel_domain }} {
+    @tg_relay {
+        path /_tg_relay/*
+        remote_ip {{ ru_relay_ip }}
+        header X-Relay-Secret {{ vault_tg_relay_secret }}
+    }
+    handle @tg_relay {
+        uri strip_prefix /_tg_relay
+        reverse_proxy https://api.telegram.org {
+            header_up Host api.telegram.org
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:3000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+}
+
+{{ sub_domain }} {
+    reverse_proxy 127.0.0.1:3010 {
+        header_up X-Real-IP {remote_host}
+    }
+}

@@ -1,0 +1,8 @@
+.DS_Store
+*.log
+*.retry
+__pycache__/
+*.pyc
+**/.vault_pass
+remnawave-cascade/group_vars/vault.yml
+remnawave-cascade/inventory/hosts.yml

@@ -1,0 +1,108 @@
+services:
+  remnawave-db:
+    image: {{ postgres_image }}
+    container_name: remnawave-db
+    hostname: remnawave-db
+    restart: always
+    shm_size: 256mb
+    env_file:
+      - .env
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - TZ=UTC
+    volumes:
+      - remnawave-db-data:/var/lib/postgresql/data
+    networks:
+      - remnawave-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  remnawave-redis:
+    image: {{ valkey_image }}
+    container_name: remnawave-redis
+    hostname: remnawave-redis
+    restart: always
+    command: >
+      valkey-server
+      --save ""
+      --appendonly no
+      --maxmemory-policy noeviction
+      --loglevel warning
+      --unixsocket /var/run/valkey/valkey.sock
+      --unixsocketperm 777
+      --port 0
+    volumes:
+      - valkey-socket:/var/run/valkey
+    networks:
+      - remnawave-network
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-s", "/var/run/valkey/valkey.sock", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  remnawave:
+    image: {{ remnawave_backend_image }}
+    container_name: remnawave
+    hostname: remnawave
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - valkey-socket:/var/run/valkey
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - remnawave-network
+    depends_on:
+      remnawave-db:
+        condition: service_healthy
+      remnawave-redis:
+        condition: service_healthy
+
+  remnawave-subscription-page:
+    image: {{ remnawave_sub_image }}
+    container_name: remnawave-subscription-page
+    hostname: remnawave-subscription-page
+    restart: always
+    env_file:
+      - .sub.env
+    ports:
+      - "127.0.0.1:3010:3010"
+    networks:
+      - remnawave-network
+    depends_on:
+      - remnawave
+
+  caddy:
+    image: {{ caddy_image }}
+    container_name: remnawave-caddy
+    restart: always
+    network_mode: host
+    volumes:
+      - /opt/remnawave/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - remnawave
+      - remnawave-subscription-page
+
+networks:
+  remnawave-network:
+    name: remnawave-network
+    driver: bridge
+    ipam:
+      config:
+        - subnet: {{ panel_subnet }}
+          gateway: {{ panel_gateway }}
+
+volumes:
+  remnawave-db-data:
+  valkey-socket:
+  caddy-data:
+  caddy-config:

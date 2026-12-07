@@ -1,0 +1,153 @@
+---
+- name: Create /opt/remnawave and backups directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0750"
+  loop:
+    - /opt/remnawave
+    - /opt/remnawave/backups
+
+- name: Check if /opt/remnawave/.env exists
+  ansible.builtin.stat:
+    path: /opt/remnawave/.env
+  register: panel_env_stat
+
+- name: Generate /opt/remnawave/.env idempotently
+  when: not panel_env_stat.stat.exists
+  block:
+    - name: Generate random PostgreSQL password
+      ansible.builtin.command: openssl rand -hex 24
+      register: pg_pass_gen
+      changed_when: false
+
+    - name: Generate random APP_SECRET
+      ansible.builtin.command: openssl rand -hex 32
+      register: app_secret_gen
+      changed_when: false
+
+    - name: Generate random METRICS_PASS
+      ansible.builtin.command: openssl rand -hex 24
+      register: metrics_pass_gen
+      changed_when: false
+
+    - name: Write /opt/remnawave/.env
+      ansible.builtin.copy:
+        dest: /opt/remnawave/.env
+        mode: "0600"
+        content: |
+          APP_PORT=3000
+          METRICS_PORT=3001
+          API_INSTANCES=1
+
+          METRICS_USER=metrics
+          METRICS_PASS={{ metrics_pass_gen.stdout }}
+
+          POSTGRES_USER=remnawave
+          POSTGRES_PASSWORD={{ pg_pass_gen.stdout }}
+          POSTGRES_DB=remnawave
+          DATABASE_URL="postgresql://remnawave:{{ pg_pass_gen.stdout }}@remnawave-db:5432/remnawave"
+
+          REDIS_SOCKET=/var/run/valkey/valkey.sock
+
+          APP_SECRET={{ app_secret_gen.stdout }}
+
+          PANEL_DOMAIN={{ panel_domain }}
+          FRONT_END_DOMAIN=*
+          SUB_PUBLIC_DOMAIN={{ sub_domain }}/sub
+
+- name: Ensure METRICS_USER, METRICS_PASS, and REDIS_SOCKET exist in /opt/remnawave/.env
+  ansible.builtin.shell: |
+    grep -q '^METRICS_USER=' /opt/remnawave/.env || echo 'METRICS_USER=metrics' >> /opt/remnawave/.env
+    grep -q '^METRICS_PASS=' /opt/remnawave/.env || echo "METRICS_PASS=$(openssl rand -hex 24)" >> /opt/remnawave/.env
+    grep -q '^REDIS_SOCKET=' /opt/remnawave/.env || echo 'REDIS_SOCKET=/var/run/valkey/valkey.sock' >> /opt/remnawave/.env
+  register: metrics_env_fix
+  changed_when: false
+
+- name: Configure Telegram notifications in /opt/remnawave/.env
+  ansible.builtin.lineinfile:
+    path: /opt/remnawave/.env
+    regexp: "^{{ item.key }}="
+    line: "{{ item.key }}={{ item.value }}"
+  loop:
+    - { key: "IS_TELEGRAM_NOTIFICATIONS_ENABLED", value: "true" }
+    - { key: "TELEGRAM_BOT_TOKEN", value: "{{ vault_telegram_bot_token }}" }
+    - { key: "TELEGRAM_NOTIFY_NODES", value: "{{ vault_telegram_chat_id }}" }
+    - { key: "TELEGRAM_NOTIFY_SERVICE", value: "{{ vault_telegram_chat_id }}" }
+    - { key: "TELEGRAM_NOTIFY_USERS", value: "{{ vault_telegram_chat_id }}" }
+    - { key: "TELEGRAM_NOTIFY_CRM", value: "{{ vault_telegram_chat_id }}" }
+    - { key: "TELEGRAM_NOTIFY_TBLOCKER", value: "{{ vault_telegram_chat_id }}" }
+  no_log: true
+  register: tg_env_fix
+
+- name: Check if /opt/remnawave/.sub.env exists
+  ansible.builtin.stat:
+    path: /opt/remnawave/.sub.env
+  register: sub_env_stat
+
+- name: Write /opt/remnawave/.sub.env idempotently
+  when: not sub_env_stat.stat.exists
+  ansible.builtin.copy:
+    dest: /opt/remnawave/.sub.env
+    mode: "0600"
+    content: |
+      APP_HOST=0.0.0.0
+      HOST=0.0.0.0
+      APP_PORT=3010
+      REMNAWAVE_PANEL_URL=http://remnawave:3000
+      REMNAWAVE_API_TOKEN=
+      CUSTOM_SUB_PREFIX=sub
+      TRUST_PROXY=true
+
+- name: Deploy Caddyfile
+  ansible.builtin.template:
+    src: Caddyfile.j2
+    dest: /opt/remnawave/Caddyfile
+    mode: "0644"
+  no_log: true
+  register: caddyfile_tpl
+
+- name: Reload Caddy when Caddyfile changes
+  ansible.builtin.command: docker compose up -d --force-recreate caddy
+  args:
+    chdir: /opt/remnawave
+  when: caddyfile_tpl.changed
+
+- name: Deploy docker-compose.yml for panel
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: /opt/remnawave/docker-compose.yml
+    mode: "0640"
+
+- name: Deploy restore_db.sh script
+  ansible.builtin.template:
+    src: restore_db.sh.j2
+    dest: /opt/remnawave/restore_db.sh
+    mode: "0750"
+
+- name: Start Remnawave panel stack
+  ansible.builtin.command: docker compose up -d --force-recreate remnawave
+  args:
+    chdir: /opt/remnawave
+  when: not panel_env_stat.stat.exists or tg_env_fix.changed
+  register: compose_recreate
+  changed_when: true
+
+- name: Ensure Remnawave panel stack is running
+  ansible.builtin.command: docker compose up -d
+  args:
+    chdir: /opt/remnawave
+  register: compose_up
+  changed_when: "'Started' in compose_up.stderr or 'Created' in compose_up.stderr"
+
+- name: Configure daily PostgreSQL backup cron job (03:00 UTC)
+  ansible.builtin.cron:
+    name: "Remnawave PostgreSQL daily backup"
+    minute: "0"
+    hour: "3"
+    user: root
+    job: >
+      /bin/bash -c 'cd /opt/remnawave && set -a && source .env && set +a &&
+      docker compose exec -T remnawave-db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" |
+      gzip > /opt/remnawave/backups/remnawave-$(date +\%Y\%m\%d-\%H\%M\%S).sql.gz &&
+      ls -1t /opt/remnawave/backups/*.sql.gz | tail -n +15 | xargs -r rm -f'

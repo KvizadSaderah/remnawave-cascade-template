@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOST="{{ inventory_hostname }}"
+BOT_TOKEN="{{ vault_telegram_bot_token }}"
+CHAT_ID="{{ vault_telegram_chat_id }}"
+STATE_DIR="/var/run/healthcheck"
+mkdir -p "${STATE_DIR}"
+
+send_tg() {
+  local msg="$1"
+{% if 'ru_relay' in group_names %}
+  curl -sS -m 10 -X POST "https://{{ panel_domain }}/_tg_relay/bot${BOT_TOKEN}/sendMessage" \
+    -H "X-Relay-Secret: {{ vault_tg_relay_secret }}" \
+    -d "chat_id=${CHAT_ID}" \
+    --data-urlencode "text=${msg}" >/dev/null || true
+{% else %}
+  curl -sS -m 10 -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+    -d "chat_id=${CHAT_ID}" \
+    --data-urlencode "text=${msg}" >/dev/null || true
+{% endif %}
+}
+
+report_state() {
+  local key="$1"
+  local ok="$2"
+  local text="$3"
+  local flag="${STATE_DIR}/${key}.alert"
+  if [[ "${ok}" == "0" && ! -f "${flag}" ]]; then
+    touch "${flag}"
+    send_tg "🚨 [${HOST}] ${text}"
+  elif [[ "${ok}" == "1" && -f "${flag}" ]]; then
+    rm -f "${flag}"
+    send_tg "✅ [${HOST}] RESOLVED: ${key}"
+  fi
+}
+
+# 1. Disk usage check (< 85%)
+DISK_PCT=$(df -P / | awk 'NR==2 {gsub("%",""); print $5}')
+if (( DISK_PCT >= 85 )); then
+  report_state "disk" 0 "Root disk usage is ${DISK_PCT}%"
+else
+  report_state "disk" 1 ""
+fi
+
+# 2. Swap usage check (< 80%)
+SWAP_TOTAL=$(awk '/SwapTotal/ {print $2}' /proc/meminfo)
+SWAP_FREE=$(awk '/SwapFree/ {print $2}' /proc/meminfo)
+if (( SWAP_TOTAL > 0 )); then
+  SWAP_USED_PCT=$(( (SWAP_TOTAL - SWAP_FREE) * 100 / SWAP_TOTAL ))
+  if (( SWAP_USED_PCT >= 80 )); then
+    report_state "swap" 0 "Swap usage high: ${SWAP_USED_PCT}%"
+  else
+    report_state "swap" 1 ""
+  fi
+fi
+
+# 3. Docker containers running check
+{% if 'eu_exit' in group_names %}
+REQUIRED_CONTAINERS="remnawave remnawave-db remnawave-redis remnawave-caddy remnawave-subscription-page remnanode"
+{% else %}
+REQUIRED_CONTAINERS="remnanode"
+{% endif %}
+
+DEAD=""
+for c in ${REQUIRED_CONTAINERS}; do
+  if ! docker ps --format '{{ '{{.Names}}' }}' | grep -qx "${c}"; then
+    DEAD="${DEAD} ${c}"
+  fi
+done
+if [[ -n "${DEAD}" ]]; then
+  report_state "containers" 0 "Containers not running:${DEAD}"
+else
+  report_state "containers" 1 ""
+fi
+
+# 4. PostgreSQL backup freshness (< 26h) on eu_exit (only after first backup exists)
+{% if 'eu_exit' in group_names %}
+LATEST_BACKUP=$(ls -1t /opt/remnawave/backups/*.sql.gz 2>/dev/null | head -n 1 || true)
+if [[ -n "${LATEST_BACKUP}" ]]; then
+  AGE_SEC=$(( $(date +%s) - $(stat -c %Y "${LATEST_BACKUP}") ))
+  if (( AGE_SEC > 93600 )); then
+    report_state "pg_backup" 0 "Latest PostgreSQL backup is older than 26h"
+  else
+    report_state "pg_backup" 1 ""
+  fi
+fi
+{% endif %}
+
+# 5. Fail2ban alerts (quiet mode: alert only on recidive bans or sshd burst >= 5)
+REC_COUNT=$(fail2ban-client status recidive 2>/dev/null | awk -F: '/Currently banned/ {gsub(/ /,"",$2); print $2}' || echo 0)
+PREV_REC_FILE="${STATE_DIR}/f2b_recidive"
+PREV_REC=$(cat "${PREV_REC_FILE}" 2>/dev/null || echo 0)
+echo "${REC_COUNT}" > "${PREV_REC_FILE}"
+if (( REC_COUNT > PREV_REC )); then
+  REC_IPS=$(fail2ban-client status recidive 2>/dev/null | awk -F: '/Banned IP list/ {print $2}' | xargs)
+  send_tg "🛡️ [${HOST}] fail2ban recidive 7d ban (total ${REC_COUNT}): ${REC_IPS}"
+fi
+
+BANNED_COUNT=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/ {gsub(/ /,"",$2); print $2}' || echo 0)
+if (( BANNED_COUNT >= 5 )); then
+  report_state "f2b_burst" 0 "fail2ban sshd burst: ${BANNED_COUNT} IPs currently banned"
+else
+  report_state "f2b_burst" 1 ""
+fi

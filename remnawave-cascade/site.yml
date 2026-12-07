@@ -1,0 +1,16 @@
+---
+- name: Prepare base OS, Docker, and UFW on all nodes
+  hosts: all
+  become: true
+  vars_files:
+    - group_vars/vault.yml
+  roles:
+    - common
+
+- name: Deploy Remnawave Panel and Caddy on EU-Exit
+  hosts: eu_exit
+  become: true
+  vars_files:
+    - group_vars/vault.yml
+  roles:
+    - remnawave_panel

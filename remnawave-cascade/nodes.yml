@@ -1,0 +1,8 @@
+---
+- name: Deploy remnanode on RU-Relay and EU-Exit
+  hosts: all
+  become: true
+  vars_files:
+    - group_vars/vault.yml
+  roles:
+    - remnanode
