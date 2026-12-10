@@ -96,6 +96,7 @@ def build_eu_profile_config(eu_sni: str, eu_priv: str, eu_short_id: str) -> dict
                 "sniffing": {
                     "enabled": True,
                     "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": True,
                 },
             }
         ],
@@ -103,6 +104,21 @@ def build_eu_profile_config(eu_sni: str, eu_priv: str, eu_short_id: str) -> dict
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "blackhole"},
         ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [
+                {
+                    "type": "field",
+                    "ip": ["geoip:private"],
+                    "outboundTag": "block",
+                },
+                {
+                    "type": "field",
+                    "protocol": ["bittorrent"],
+                    "outboundTag": "block",
+                },
+            ],
+        },
     }
 
 
@@ -147,7 +163,7 @@ def build_ru_profile_config(
                 "protocol": "vless",
                 "settings": {"clients": [], "decryption": "none"},
                 "streamSettings": reality_stream(),
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
             },
         ],
         "outbounds": [
@@ -187,6 +203,16 @@ def build_ru_profile_config(
         "routing": {
             "domainStrategy": "AsIs",
             "rules": [
+                {
+                    "type": "field",
+                    "ip": ["geoip:private"],
+                    "outboundTag": "block",
+                },
+                {
+                    "type": "field",
+                    "protocol": ["bittorrent"],
+                    "outboundTag": "block",
+                },
                 {
                     "type": "field",
                     "inboundTag": ["inbound-clients"],
